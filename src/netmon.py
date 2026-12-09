@@ -17,10 +17,11 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 import netinfo
+import proxyinfo
 from traffic import TrafficStore, ALL_NIC
 
 APP_NAME = "网络监控中心"
-APP_VER = "1.4.0"
+APP_VER = "1.7.1"
 FONT = "Microsoft YaHei UI"
 
 # ---------- 配色（浅色简洁风） ----------
@@ -488,6 +489,400 @@ class TrafficPanel:
         self.app._toast("流量历史已清空", "ok")
 
 
+class ToggleSwitch(tk.Canvas):
+    """轻量开关控件：开启为主色、关闭为灰色，点击切换。"""
+
+    def __init__(self, master, px, value=False, command=None, width=40, height=22):
+        w, h = px(width), px(height)
+        super().__init__(master, width=w, height=h, bg=CARD,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._px = px
+        self._sw_w, self._sw_h = w, h
+        self.value = bool(value)
+        self._command = command
+        self._enabled = True
+        self.bind("<Button-1>", self._on_click)
+        self.draw()
+
+    def draw(self):
+        self.delete("all")
+        w, h, r = self._sw_w, self._sw_h, self._sw_h / 2
+        color = PRIMARY if self.value else "#CBD5E1"
+        self.create_oval(0, 0, h, h, fill=color, outline="")
+        self.create_oval(w - h, 0, w, h, fill=color, outline="")
+        self.create_rectangle(r, 0, w - r, h, fill=color, outline="")
+        pad = max(2, self._px(2))
+        x1, x2 = (w - h + pad, w - pad) if self.value else (pad, h - pad)
+        self.create_oval(x1, pad, x2, h - pad, fill="white", outline="")
+
+    def set(self, value):
+        self.value = bool(value)
+        self.draw()
+
+    def enable(self, on=True):
+        self._enabled = on
+        self.configure(cursor="hand2" if on else "arrow")
+
+    def _on_click(self, event):
+        if self._enabled and self._command:
+            self._command(not self.value)
+
+
+class ProxyPanel:
+    """当前代理检查：主界面一行常显状态；详细字段与检测明细在独立弹窗中展示。"""
+
+    FIELDS = (("inet", "系统代理"), ("override", "绕过列表"), ("pac", "PAC / 自动检测"),
+              ("winhttp", "WinHTTP"), ("env", "环境变量"), ("effective", "生效代理"))
+
+    def __init__(self, parent, app):
+        self.app = app
+        self.fp, self.px = app.fp, app.px
+        self.settings = None
+        self._sig = None
+        self._checking = False
+        self._poll_ms = 20000
+        self._detail = None
+        self._res = None
+        self._full = {}
+        self._switching = False
+
+        outer = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        outer.pack(fill="x", pady=(self.px(8), 0))
+        self.outer = outer
+
+        head = tk.Frame(outer, bg=CARD)
+        head.pack(fill="x", padx=self.px(16), pady=(self.px(8), 0))
+        self.head = head
+        tk.Label(head, text="当前代理", bg=CARD, fg=TEXT,
+                 font=self.fp(12, True)).pack(side="left")
+        self.lbl_mode = tk.Label(head, text="—", bg=ROW_ALT, fg=MUTED,
+                                 font=self.fp(10, True), padx=self.px(8), pady=self.px(2))
+        self.lbl_mode.pack(side="left", padx=(self.px(10), 0))
+        self.lbl_sum = tk.Label(head, text="", bg=CARD, fg=TEXT, font=self.fp(10))
+        self.lbl_sum.pack(side="left", padx=(self.px(10), 0))
+        self.lbl_brief = tk.Label(head, text="", bg=CARD, fg=MUTED, font=self.fp(10, True))
+        self.lbl_brief.pack(side="left", padx=(self.px(10), 0))
+
+        # 右侧：系统代理开关 + 原有按钮
+        sw_box = tk.Frame(head, bg=CARD)
+        sw_box.pack(side="right")
+        self.lbl_sw = tk.Label(sw_box, text="代理开关", bg=CARD, fg=TEXT, font=self.fp(10))
+        self.lbl_sw.pack(side="left", padx=(0, self.px(6)))
+        self.sw = ToggleSwitch(sw_box, self.px, value=False, command=self._toggle_switch)
+        self.sw.pack(side="left")
+        self.btn_check = ttk.Button(head, text="检查代理", style="Primary.TButton",
+                                    command=self.check)
+        self.btn_check.pack(side="right", padx=(0, self.px(12)))
+        self.btn_detail = ttk.Button(head, text="详情", width=6, command=self._open_detail)
+        self.btn_detail.pack(side="right", padx=(0, self.px(8)))
+        ttk.Button(head, text="刷新", width=6,
+                   command=lambda: self.refresh_config(True)).pack(
+                       side="right", padx=(0, self.px(8)))
+
+        # 先用不调用 netsh 的快速读取解析状态徽章，避免「检测中」迟迟不消失
+        self.app.root.after(150, lambda: self.refresh_config(False))
+        self.app.root.after(1500, lambda: self.refresh_config(True))
+        self.app.root.after(self._poll_ms, self._poll)
+
+    # ---------- 工具 ----------
+    @staticmethod
+    def _short(v, n=30):
+        v = str(v or "—").replace("\n", " ")
+        return v if len(v) <= n else v[:n - 1] + "…"
+
+    def _set(self, key, value):
+        self._full[key] = str(value or "—")
+        if self._detail is not None and self._detail.winfo_exists():
+            self.d_vars[key].set(self._full[key])
+
+    def _async(self, fn, done):
+        def worker():
+            try:
+                payload = fn()
+            except Exception as e:
+                payload = {"error": str(e)}
+            try:
+                self.app.root.after(0, lambda: done(payload))
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------- 配置显示 ----------
+    def refresh_config(self, with_winhttp=True):
+        self._async(lambda: proxyinfo.read_settings(with_winhttp), self._apply_settings)
+
+    def _apply_settings(self, st):
+        if not isinstance(st, dict) or "error" in st:
+            self.lbl_mode.configure(text="读取失败", bg=ROW_ALT, fg=ERR)
+            return
+        if self.settings and not st.get("winhttp"):
+            st["winhttp"] = self.settings.get("winhttp", "—")
+        self.settings = st
+        self._sig = proxyinfo.signature(st)
+
+        kind = st["kind"]
+        if kind in ("manual", "pac", "auto"):
+            bg, fg = PRIMARY_BG, PRIMARY
+        elif kind == "env":
+            bg, fg = "#FFF4E5", WARN
+        else:
+            bg, fg = ROW_ALT, MUTED
+        self.lbl_mode.configure(text=st["mode"], bg=bg, fg=fg)
+
+        # 开关与系统代理真实状态保持同步（切换进行中时不回写，避免抖动）
+        if not self._switching:
+            self.sw.set(st["enabled"])
+
+        if st["enabled"]:
+            inet = st["server"] or "已启用（未设置地址）"
+        elif st["server"]:
+            inet = "未启用 · 保留 " + st["server"]
+        else:
+            inet = "未启用"
+        pac = st["pac"] or ("自动检测 (WPAD)" if st["auto_detect"] else "—")
+        env = (f"{st['env'].get('_source', 'HTTP_PROXY')}={st['env_proxy']}"
+               if st["env_proxy"] else "未设置")
+        eff = (f"{st['effective_source']} · {st['effective']}"
+               if st["effective"] else "无")
+        for key, value in (("inet", inet), ("override", st["override"]),
+                           ("pac", pac), ("winhttp", st["winhttp"]),
+                           ("env", env), ("effective", eff)):
+            self._set(key, value)
+        self.lbl_sum.configure(text=self._short(
+            "生效 " + eff if st["effective"] else "无生效代理（未配代理的程序将直连）", 44))
+        self._sync_detail_header()
+
+    # ---------- 系统代理开关 ----------
+    def _toggle_switch(self, want_on):
+        if self._switching:
+            return
+        self._switching = True
+        self.sw.enable(False)
+        self.sw.set(want_on)  # 先给出即时反馈
+
+        def work():
+            return proxyinfo.set_enabled(want_on)
+
+        def done(res):
+            self._switching = False
+            try:
+                self.sw.enable(True)
+            except Exception:
+                pass
+            ok = isinstance(res, tuple) and res[0]
+            msg = res[1] if isinstance(res, tuple) else "操作失败"
+            if not ok:
+                self.app._toast(msg, "err")
+            else:
+                self.app._toast(msg, "ok")
+            # 以系统真实状态为准回读，避免开关显示与实际不一致
+            self.refresh_config(True)
+
+        self._async(work, done)
+
+    def _poll(self):
+        try:
+            if not self.outer.winfo_exists():
+                return
+        except Exception:
+            return
+
+        def done(st):
+            try:
+                if isinstance(st, dict) and "error" not in st:
+                    if self.settings and not st.get("winhttp"):
+                        st["winhttp"] = self.settings.get("winhttp", "—")
+                    if proxyinfo.signature(st) != self._sig:
+                        self._apply_settings(st)
+                if self.outer.winfo_exists():
+                    self.app.root.after(self._poll_ms, self._poll)
+            except Exception:
+                pass
+        self._async(lambda: proxyinfo.read_settings(False), done)
+
+    # ---------- 连通性检查 ----------
+    def check(self):
+        if self._checking:
+            return
+        self._checking = True
+        self._check_seq = getattr(self, "_check_seq", 0) + 1
+        seq = self._check_seq
+        self.btn_check.configure(state="disabled", text="检查中…")
+        self.lbl_brief.configure(text="检查中…", fg=MUTED)
+        self._res = None
+        if self._detail is not None and self._detail.winfo_exists():
+            self.d_result.configure(text="正在检测代理端口、出网连通性与出口 IP…", fg=MUTED)
+            self.d_detail.configure(text="")
+            self.d_others.configure(text="")
+        # 兜底：万一后台线程异常终止未回调，25 秒后强制恢复，避免一直停在「检查中」
+        self.app.root.after(25000, lambda: self._check_watchdog(seq))
+
+        def work():
+            st = proxyinfo.read_settings(True)
+            return {"settings": st, "result": proxyinfo.check(st)}
+
+        def done(payload):
+            if seq != self._check_seq:
+                return
+            self._checking = False
+            try:
+                self.btn_check.configure(state="normal", text="检查代理")
+            except Exception:
+                pass
+            if "error" in payload:
+                self.lbl_brief.configure(text="检查失败", fg=ERR)
+                self._res = {"level": "err", "note": "检查失败：" + payload["error"],
+                             "error": payload["error"]}
+                self._sync_detail_result()
+                return
+            self._apply_settings(payload["settings"])
+            self._res = payload["result"]
+            self._sync_detail_result()
+
+        self._async(work, done)
+
+    def _check_watchdog(self, seq):
+        """检查超时兜底：恢复按钮与状态，提示用户重试。"""
+        if not self._checking or seq != getattr(self, "_check_seq", 0):
+            return
+        self._checking = False
+        self._check_seq += 1
+        try:
+            self.btn_check.configure(state="normal", text="检查代理")
+            self.lbl_brief.configure(text="检查超时，请重试", fg=WARN)
+        except Exception:
+            pass
+        self._res = {"level": "err", "note": "检查超时，请重试", "error": "timeout"}
+        self._sync_detail_result()
+
+    def _apply_check_result_labels(self, res):
+        colors = {"ok": OK, "warn": WARN, "err": ERR}
+        self.lbl_brief.configure(text=self._short(res["note"], 36),
+                                 fg=colors.get(res["level"], MUTED))
+
+    # ---------- 详情弹窗 ----------
+    def _open_detail(self):
+        if self._detail is not None and self._detail.winfo_exists():
+            self._detail.deiconify()
+            self._detail.lift()
+            return
+        win = tk.Toplevel(self.app.root)
+        win.title("当前代理 — 详细信息")
+        win.configure(bg=CARD)
+        win.transient(self.app.root)
+        w, h = self.px(680), self.px(470)
+        win.geometry(f"{w}x{h}")
+        win.resizable(False, False)
+        try:
+            ico = resource_path("icon.ico")
+            if os.path.exists(ico):
+                win.iconbitmap(ico)
+        except Exception:
+            pass
+        self._detail = win
+        self.d_vars = {k: tk.StringVar(value="—") for k, _ in self.FIELDS}
+
+        top = tk.Frame(win, bg=CARD)
+        top.pack(fill="x", padx=self.px(18), pady=(self.px(14), 0))
+        tk.Label(top, text="代理配置", bg=CARD, fg=TEXT,
+                 font=self.fp(13, True)).pack(side="left")
+        self.d_mode = tk.Label(top, text="—", bg=PRIMARY_BG, fg=PRIMARY,
+                               font=self.fp(10, True), padx=self.px(8), pady=self.px(2))
+        self.d_mode.pack(side="left", padx=(self.px(12), 0))
+        self.d_eff = tk.Label(top, text="", bg=CARD, fg=TEXT, font=self.fp(11), anchor="w")
+        self.d_eff.pack(side="left", padx=(self.px(12), 0))
+
+        grid = tk.Frame(win, bg=CARD)
+        grid.pack(fill="both", expand=True, padx=self.px(18), pady=(self.px(10), 0))
+        for i, (key, title) in enumerate(self.FIELDS):
+            cell = tk.Frame(grid, bg=ROW_ALT, highlightthickness=1, highlightbackground=LINE)
+            cell.grid(row=i // 2, column=i % 2, sticky="nsew",
+                      padx=(0 if i % 2 == 0 else self.px(8), 0), pady=(0, self.px(8)))
+            tk.Label(cell, text=title, bg=ROW_ALT, fg=MUTED,
+                     font=self.fp(10), anchor="w").pack(
+                         fill="x", padx=self.px(9), pady=(self.px(5), 0))
+            tk.Label(cell, textvariable=self.d_vars[key], bg=ROW_ALT, fg=TEXT,
+                     font=self.fp(10), wraplength=self.px(280), justify="left",
+                     anchor="w").pack(fill="x", padx=self.px(9), pady=(0, self.px(6)))
+        grid.columnconfigure(0, weight=1)
+        grid.columnconfigure(1, weight=1)
+
+        resbox = tk.Frame(win, bg=CARD)
+        resbox.pack(fill="x", padx=self.px(18))
+        self.d_result = tk.Label(resbox, text="尚未检查 — 点击主面板「检查代理」",
+                                 bg=CARD, fg=MUTED, font=self.fp(11, True), anchor="w")
+        self.d_result.pack(fill="x")
+        self.d_detail = tk.Label(resbox, text="", bg=CARD, fg=MUTED,
+                                 font=self.fp(10), anchor="w", wraplength=self.px(620),
+                                 justify="left")
+        self.d_detail.pack(fill="x")
+        self.d_others = tk.Label(resbox, text="", bg=CARD, fg=MUTED,
+                                 font=self.fp(10), anchor="w", wraplength=self.px(620),
+                                 justify="left")
+        self.d_others.pack(fill="x")
+
+        tk.Label(win, text="只读检测，不修改系统代理；出口 IP 仅在本机显示，不写入配置文件。",
+                 bg=CARD, fg=MUTED, font=self.fp(10), anchor="w").pack(
+                     fill="x", padx=self.px(18), pady=(self.px(6), self.px(12)))
+
+        win.bind("<Destroy>", self._on_detail_destroy)
+        self._sync_detail_header()
+        self._sync_detail_result()
+
+    def _on_detail_destroy(self, event):
+        if event.widget is self._detail:
+            self._detail = None
+
+    def _sync_detail_header(self):
+        if self._detail is None or not self._detail.winfo_exists():
+            return
+        st = self.settings
+        if not st:
+            return
+        kind = st["kind"]
+        if kind in ("manual", "pac", "auto"):
+            bg, fg = PRIMARY_BG, PRIMARY
+        elif kind == "env":
+            bg, fg = "#FFF4E5", WARN
+        else:
+            bg, fg = ROW_ALT, MUTED
+        self.d_mode.configure(text=st["mode"], bg=bg, fg=fg)
+        self.d_eff.configure(text=self._full.get("effective", "—"))
+        for key in self.d_vars:
+            self.d_vars[key].set(self._full.get(key, "—"))
+
+    def _sync_detail_result(self):
+        res = self._res
+        if not res:
+            return
+        self._apply_check_result_labels(res)
+        if self._detail is None or not self._detail.winfo_exists():
+            return
+        if res.get("error"):
+            self.d_result.configure(text=res["error"], fg=ERR)
+            return
+        self._apply_check_result_labels(res)
+        colors = {"ok": OK, "warn": WARN, "err": ERR}
+        self.d_result.configure(text=res["note"], fg=colors.get(res["level"], MUTED))
+        bits = []
+        if res.get("target"):
+            bits.append(f"{res['source']} {res['target']}")
+            bits.append("端口可达 %d ms" % round(res["tcp_ms"]) if res["tcp_ok"] else "端口不可达")
+            bits.append("代理出口 " + (res["proxy_ip"] or "获取失败"))
+        bits.append("直连出口 " + (res["direct_ip"] or "不可用"))
+        bits.append("检测于 " + res["checked_at"])
+        self.d_detail.configure(text=" · ".join(bits))
+        others = res.get("others") or []
+        if others:
+            parts = []
+            for c in others:
+                state = "可达 %d ms" % round(c["ms"]) if c["ok"] else "不可达"
+                parts.append("%s %s %s" % (c["label"], c["addr"], state))
+            self.d_others.configure(text="其他候选：" + " · ".join(parts))
+        else:
+            self.d_others.configure(text="")
+
+
 class Collector(threading.Thread):
     """后台采集线程，避免阻塞界面。"""
 
@@ -550,6 +945,11 @@ class App:
         self.switch_cfg = {}
         self.switch_mode = "unknown"
         self._switching = False
+        self._last_switch_ms = 0.0
+        self.health = {}           # {"wan": (是否通, 说明), "lan": (...)}
+        self._health_miss = {}     # 连续失败计数，用于抗抖动
+        self._health_busy = False
+        self.display_state = "switching"
         self._busy = False
         self._port_sig = None
         self._ad_sig = None
@@ -577,7 +977,7 @@ class App:
         self.root.title(f"{APP_NAME} v{APP_VER}")
         self.root.configure(bg=BG)
         self._set_icon()
-        w, h = self.px(1240), self.px(820)
+        w, h = self.px(1240), self.px(880)
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         self.root.geometry(f"{min(w, sw - 60)}x{min(h, sh - 90)}+{(sw - min(w, sw - 60)) // 2}+{max(20, (sh - min(h, sh - 90)) // 2 - 30)}")
         self.root.minsize(self.px(1000), self.px(640))
@@ -594,6 +994,10 @@ class App:
         self._tick()
         self._auto_probe()
         self._auto_check_loop()
+        self.root.after(5000, self._sync_nrpt_loop)
+        self.root.after(1200, self._probe_health_loop)
+        self.root.after(20000, self._health_loop)
+        threading.Thread(target=netinfo.warm_ps, daemon=True).start()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -871,20 +1275,54 @@ class App:
         tk.Label(row, text="内外网优先", bg=CARD, fg=TEXT, font=self.fp(12, True)).pack(side="left")
         self.btn_switch = ttk.Button(row, text="检测中…", style="Primary.TButton", width=16,
                                      command=self._toggle_mode)
-        self.btn_switch.pack(side="left", padx=(self.px(14), self.px(12)))
+        self.btn_switch.pack(side="left", padx=(self.px(14), self.px(8)))
+        self.btn_repair = ttk.Button(row, text="修复网络", width=9, command=self._repair_network)
+        self.btn_repair.pack(side="left", padx=(0, self.px(12)))
         self.lbl_mode = tk.Label(row, text="", bg=CARD, fg=MUTED, font=self.fp(12, True))
         self.lbl_mode.pack(side="left")
         self.lbl_switch_info = tk.Label(row, text="", bg=CARD, fg=MUTED, font=self.fp(11))
         self.lbl_switch_info.pack(side="right")
 
-        tk.Label(bar, text="切换原理：优先网卡跃点设为 10、另一张设为 100（仅调整 IPv4 默认路由，直连网段与静态路由不受影响）。",
-                 bg=CARD, fg=MUTED, font=self.fp(11), anchor="w").pack(
-                     fill="x", padx=self.px(16), pady=(self.px(5), self.px(10)))
+        # 说明区：默认展开，可收起（状态记在 config.json 的 hint_open）
+        self.lbl_hint_toggle = tk.Label(bar, text="", bg=CARD, fg=MUTED, font=self.fp(11),
+                                        cursor="hand2")
+        self.lbl_hint_toggle.pack(side="top", anchor="w", padx=self.px(16),
+                                  pady=(self.px(6), 0))
+        self.lbl_hint_toggle.bind("<Button-1>", lambda _e: self._toggle_hint())
+
+        self.lbl_hint = tk.Label(
+            bar, text="状态判定：外网检测（默认 baidu.com）通过才显示「外网优先」，内网检测（默认 coa.crrcgc.cc）通过才显示「内网优先」，"
+                      "都不满足（含刚切换未出结果）显示「切换中」；地址见 config.json 的 switch.wan_check / switch.lan_check，每 8 秒探测一次。"
+                      "切换原理：优先网卡跃点 10、另一张 100（只改 IPv4 默认路由，直连网段与静态路由不受影响），其他网卡跃点若挤进前二会抬到 101；"
+                      "跃点由 IP Helper 直写，切换后清空目的缓存与 DNS 缓存（只改跃点会留着旧网关的下一跳缓存，表现为「显示已切换、实际还走老网卡」）；"
+                      "switch.lan_domains 配置的后缀在内网优先时经内网 DNS 解析（NRPT），切回外网优先自动恢复。",
+            bg=CARD, fg=MUTED, font=self.fp(11), anchor="w",
+            wraplength=self.px(1180), justify="left")
+        self._render_hint()
+
+    def _render_hint(self):
+        """展开/收起状态判定说明。"""
+        open_ = getattr(self, "_hint_open", True)
+        if open_:
+            self.lbl_hint_toggle.configure(text="▲ 收起状态判定说明")
+            if not self.lbl_hint.winfo_ismapped():
+                self.lbl_hint.pack(fill="x", padx=self.px(16), pady=(self.px(2), self.px(10)))
+        else:
+            self.lbl_hint_toggle.configure(text="▼ 展开状态判定说明")
+            self.lbl_hint.pack_forget()
+            self.lbl_hint_toggle.pack_configure(pady=(self.px(6), self.px(8)))
+
+    def _toggle_hint(self):
+        self._hint_open = not getattr(self, "_hint_open", True)
+        self._render_hint()
+        self._save_config()
 
     # --- Tab1 网卡 ---
     def _build_tab_adapters(self):
         tab = self.tab_ad
         self._build_switch_bar(tab)
+        # 当前代理检查（一行常显，详情可展开；放在表格前保证小窗口也可见）
+        self.proxy_panel = ProxyPanel(tab, self)
         card = tk.Frame(tab, bg=CARD, highlightthickness=1, highlightbackground=LINE)
         card.pack(fill="both", expand=True)
 
@@ -892,7 +1330,8 @@ class App:
                 ("ip", "IP 地址", 230, "w"), ("prefix", "前缀", 62, "w"),
                 ("gw", "默认网关", 150, "w"), ("metric", "跃点", 64, "center"),
                 ("down", "下行", 100, "e"), ("up", "上行", 100, "e")]
-        self.tv_ad = ttk.Treeview(card, columns=[c[0] for c in cols], show="headings", selectmode="browse")
+        self.tv_ad = ttk.Treeview(card, columns=[c[0] for c in cols], show="headings",
+                                  selectmode="browse", height=3)
         for key, title, width, anchor in cols:
             self.tv_ad.heading(key, text=title, anchor=anchor)
             self.tv_ad.column(key, width=self.px(width), anchor=anchor,
@@ -915,45 +1354,43 @@ class App:
         self.tv_ad.bind("<Button-3>", self._ad_menu)
         self.tv_ad.bind("<Double-1>", lambda e: self.ent_m4.focus_set())
 
-        # 流量统计面板（可折叠 / 可放大）
-        self.traffic_panel = TrafficPanel(tab, self, height=self.px(150))
+        # 流量统计面板（可折叠 / 可放大）；嵌入时压缩图表高度，为页签内容留空间
+        self.traffic_panel = TrafficPanel(tab, self, height=self.px(88))
         self._traffic_panels.append(self.traffic_panel)
 
-        # 跃点数配置卡片
+        # 跃点数配置卡片（单行紧凑布局）
         conf = tk.Frame(tab, bg=CARD, highlightthickness=1, highlightbackground=LINE)
         conf.pack(fill="x", pady=(self.px(10), 0))
 
         row1 = tk.Frame(conf, bg=CARD)
-        row1.pack(fill="x", padx=self.px(16), pady=(self.px(12), 0))
+        row1.pack(fill="x", padx=self.px(16), pady=(self.px(9), 0))
         tk.Label(row1, text="跃点数配置", bg=CARD, fg=TEXT, font=self.fp(12, True)).pack(side="left")
-        self.lbl_sel = tk.Label(row1, text="未选择适配器（在上方列表中单击一行）",
+        self.lbl_sel = tk.Label(row1, text="未选择适配器",
                                 bg=CARD, fg=MUTED, font=self.fp(11))
-        self.lbl_sel.pack(side="left", padx=self.px(12))
+        self.lbl_sel.pack(side="left", padx=self.px(10))
 
-        row2 = tk.Frame(conf, bg=CARD)
-        row2.pack(fill="x", padx=self.px(16), pady=(self.px(8), 0))
-        tk.Label(row2, text="IPv4 跃点", bg=CARD, fg=TEXT, font=self.fp(12)).pack(side="left")
+        tk.Label(row1, text="IPv4 跃点", bg=CARD, fg=TEXT, font=self.fp(12)).pack(
+            side="left", padx=(self.px(12), 0))
         self.var_m4 = tk.StringVar()
-        self.ent_m4 = ttk.Entry(row2, textvariable=self.var_m4, width=9)
-        self.ent_m4.pack(side="left", padx=(self.px(8), self.px(18)))
-        tk.Label(row2, text="IPv6 跃点", bg=CARD, fg=TEXT, font=self.fp(12)).pack(side="left")
+        self.ent_m4 = ttk.Entry(row1, textvariable=self.var_m4, width=8)
+        self.ent_m4.pack(side="left", padx=(self.px(6), self.px(12)))
+        tk.Label(row1, text="IPv6 跃点", bg=CARD, fg=TEXT, font=self.fp(12)).pack(side="left")
         self.var_m6 = tk.StringVar()
-        self.ent_m6 = ttk.Entry(row2, textvariable=self.var_m6, width=9)
-        self.ent_m6.pack(side="left", padx=(self.px(8), self.px(18)))
+        self.ent_m6 = ttk.Entry(row1, textvariable=self.var_m6, width=8)
+        self.ent_m6.pack(side="left", padx=(self.px(6), self.px(12)))
         for ent in (self.ent_m4, self.ent_m6):
             ent.bind("<Key>", self._mark_metric_dirty)
 
-        self.btn_apply = ttk.Button(row2, text="应用", style="Primary.TButton", command=self._apply_metric)
+        self.btn_apply = ttk.Button(row1, text="应用", style="Primary.TButton", command=self._apply_metric)
         self.btn_apply.pack(side="left")
-        self.btn_auto = ttk.Button(row2, text="恢复自动", command=lambda: self._apply_metric(auto=True))
-        self.btn_auto.pack(side="left", padx=(self.px(8), 0))
-        self.btn_reset = ttk.Button(row2, text="撤销输入", command=self._reset_metric_input)
-        self.btn_reset.pack(side="left", padx=(self.px(8), 0))
+        self.btn_auto = ttk.Button(row1, text="恢复自动", command=lambda: self._apply_metric(auto=True))
+        self.btn_auto.pack(side="left", padx=(self.px(6), 0))
+        self.btn_reset = ttk.Button(row1, text="撤销输入", command=self._reset_metric_input)
+        self.btn_reset.pack(side="left", padx=(self.px(6), 0))
 
-        hint = ("跃点数（Metric）越大优先级越低；同一目标存在多条路由时，系统选择跃点数最小的链路。"
-                "取值范围 1–9999，修改立即生效。")
+        hint = ("跃点数越大优先级越低；取值 1–9999，修改立即生效。")
         tk.Label(conf, text=hint, bg=CARD, fg=MUTED, font=self.fp(11),
-                 anchor="w").pack(fill="x", padx=self.px(16), pady=(self.px(6), self.px(12)))
+                 anchor="w").pack(fill="x", padx=self.px(16), pady=(self.px(4), self.px(8)))
 
         self._set_metric_enabled(False)
 
@@ -1204,6 +1641,90 @@ class App:
         except Exception:
             pass
         self.root.after(10000, self._auto_check_loop)
+
+    def _health_loop(self):
+        """每 60 秒核对实际出口是否与「内外网优先」一致。
+
+        只改跃点不清目的缓存时，路由表看着是对的、流量却还走旧网卡，界面上完全
+        看不出来（症状是「显示内网优先，但内网还是连不上」）。这里主动发现并提示。
+        """
+        self.root.after(60000, self._health_loop)
+        try:
+            if getattr(self, "_switching", False) or self.switch_mode not in ("lan", "wan"):
+                return
+            lan, wan = self._switch_adapters()
+            if not lan or not wan:
+                return
+            threading.Thread(target=self._health_worker,
+                             args=(self.switch_mode, lan, wan), daemon=True).start()
+        except Exception:
+            pass
+
+    def _health_worker(self, mode, lan, wan):
+        try:
+            ok, src = self._check_egress(mode, lan, wan)
+        except Exception:
+            return
+        if ok is False and getattr(self, "_egress_warned", None) != (mode, src):
+            self._egress_warned = (mode, src)
+            label = "内网" if mode == "lan" else "外网"
+            self.root.after(0, lambda: self._toast(
+                f"出口与{label}优先不一致（当前从 {src} 发出），点一次切换即可修复", "warn"))
+        elif ok is not False:
+            self._egress_warned = None
+
+    def _sync_nrpt_loop(self):
+        """每 30 秒校验 NRPT 规则与当前内外网优先状态是否一致。
+
+        用户可能在应用之外（如直接用 netsh）修改跃点，导致切到外网优先后
+        NRPT 规则残留——域名仍被强制走内网 DNS，解析到内网视图地址而无法连接。
+        这里根据跃点实际状态自动同步：内网优先则确保规则存在，外网优先则移除。
+        """
+        self.root.after(30000, self._sync_nrpt_loop)
+        try:
+            domains = list(self.switch_cfg.get("lan_domains") or [])
+            lan_name = self.switch_cfg.get("lan_name") or ""
+            wan_name = self.switch_cfg.get("wan_name") or ""
+            if not domains or not lan_name or not wan_name:
+                return
+            if getattr(self, "_switching", False):
+                return
+            if getattr(self, "_sig_busy", False):
+                return
+            threading.Thread(target=self._sync_nrpt_worker,
+                             args=(domains, lan_name, wan_name), daemon=True).start()
+        except Exception:
+            pass
+
+    def _sync_nrpt_worker(self, domains, lan_name, wan_name):
+        try:
+            adapters = {a["name"]: a for a in netinfo.get_adapters()}
+            lan = adapters.get(lan_name)
+            wan = adapters.get(wan_name)
+            if not lan or not wan:
+                return
+            want_lan = (lan.get("metric_v4") or 9999) < (wan.get("metric_v4") or 9999)
+            rules = netinfo.nrpt_list()          # 一次查全部，原来每条域名查一次
+            add = [ns for ns in domains if want_lan and ns not in rules]
+            drop = [ns for ns in domains if not want_lan and ns in rules]
+            if not add and not drop:
+                return
+            if add:
+                servers = netinfo.dns_servers(lan_name)
+                if not servers:
+                    return
+                ok, _ = netinfo.nrpt_apply([(ns, servers[0]) for ns in add])
+                changed = ok
+            else:
+                ok, _ = netinfo.nrpt_apply(remove_names=drop)
+                changed = ok
+            if changed:
+                netinfo.flush_dns()
+                mode = "内网" if want_lan else "外网"
+                self.root.after(0, lambda m=mode: self._toast(
+                    f"检测到{mode}优先，域名分流已自动同步", "info"))
+        except Exception:
+            pass
 
     def _merge_items(self, parsed):
         added = updated = 0
@@ -1621,37 +2142,136 @@ class App:
             return "wan"
         return "auto"
 
+    def _repair_network(self):
+        """不改优先级，只做一次清理：重放跃点 + 清目的缓存 + 清 DNS + 摘僵连接。
+
+        用于「明显是网断了/应用发不出东西，但不想来回切换」的场景。
+        """
+        if self.switch_mode not in ("lan", "wan"):
+            messagebox.showinfo(APP_NAME, "当前没有明确的优先级状态，请先用左侧按钮切换一次。")
+            return
+        self._toggle_mode(force=self.switch_mode)
+
+    def _health_state(self, intent):
+        """按真实连通判定显示状态：内网优先 / 外网优先 / 切换中。
+
+        - 内网优先：http 探测到内网站点通（默认 coa.crrcgc.cc）
+        - 外网优先：探测到百度通
+        - 任一条件不满足（含尚未探测出结果）：切换中
+        """
+        health = getattr(self, "health", {})
+        miss = getattr(self, "_health_miss", {})
+        prev = getattr(self, "display_state", "switching")
+
+        def ok(key):
+            res = health.get(key)
+            hit = bool(res and res[0])
+            if hit:
+                return True
+            # 连续失败不到 2 次且刚才就是这个状态，沿用上次结论，避免单次抖动
+            return miss.get(key, 9) < 2 and prev == key
+
+        lan_ok, wan_ok = ok("lan"), ok("wan")
+        if intent == "lan":
+            return "lan" if lan_ok else "switching"
+        if intent == "wan":
+            return "wan" if wan_ok else "switching"
+        if lan_ok:
+            return "lan"
+        if wan_ok:
+            return "wan"
+        return "switching"
+
     def _update_switch_ui(self, mode=None):
         if self._switching or not hasattr(self, "btn_switch"):
             return
         lan, wan = self._switch_adapters()
         self.switch_mode = mode or self._mode_of(lan, wan)
+        state = self._health_state(self.switch_mode)
+        self.display_state = state
 
         labels = {
             "lan": ("● 当前：内网优先", PRIMARY),
             "wan": ("● 当前：外网优先", PRIMARY),
-            "auto": ("○ 当前：自动跃点", MUTED),
-            "unknown": ("○ 未检测到内外网双网卡", WARN),
+            "switching": ("◐ 切换中…", WARN),
         }
-        text, color = labels.get(self.switch_mode, labels["unknown"])
+        if self.switch_mode == "unknown" and not (getattr(self, "health", {}).get("wan")
+                                                  or getattr(self, "health", {}).get("lan")):
+            text, color = "○ 未检测到内外网双网卡", MUTED
+        else:
+            text, color = labels.get(state, labels["switching"])
         self.lbl_mode.configure(text=text, fg=color)
-        target = "外网优先" if self.switch_mode == "lan" else "内网优先"
-        self.btn_switch.configure(
-            text="切换到" + target if self.switch_mode != "unknown" else "无法切换",
-            state="normal" if self.switch_mode != "unknown" else "disabled")
+
+        # 按钮动作按「意图」（跃点比较结果）决定，不受探测延迟影响
+        intent = self.switch_mode
+        if intent == "unknown":
+            self.btn_switch.configure(text="无法切换", state="disabled")
+        else:
+            target = "外网优先" if intent == "lan" else "内网优先"
+            self.btn_switch.configure(text="切换到" + target, state="normal")
 
         def describe(ad, role):
             ips = [i["ip"] for i in ad["ips"] if i["family"] == "IPv4"]
             return f"{role} {ad['name']} · {ips[0] if ips else '—'} · 跃点 {ad['metric_v4']}"
 
         parts = []
+        health = getattr(self, "health", {})
+        for key, name in (("wan", "外网"), ("lan", "内网")):
+            res = health.get(key)
+            parts.append(f"{name}检测 {'✓' if res[0] else '✗'} {res[1]}" if res
+                         else f"{name}检测 …")
         if lan:
             parts.append(describe(lan, "内网"))
         if wan:
             parts.append(describe(wan, "外网"))
+        if getattr(self, "_last_switch_ms", 0):
+            parts.append(f"上次切换 {self._last_switch_ms:.0f} ms")
         self.lbl_switch_info.configure(text="      ".join(parts) if parts else "未识别到配置中的网卡")
 
-    def _toggle_mode(self):
+    # ---------- 状态判定：真实连通探测 ----------
+    def _probe_health_loop(self):
+        """每 8 秒探测一次「外网是否真通」「内网是否真通」，用于三态显示。"""
+        self.root.after(8000, self._probe_health_loop)
+        self._probe_once()
+
+    def _probe_once(self):
+        if getattr(self, "_health_busy", False) or getattr(self, "_switching", False):
+            return
+        self._health_busy = True
+        wan_url = self.switch_cfg.get("wan_check") or "http://www.baidu.com/"
+        lan_url = self.switch_cfg.get("lan_check") or "http://coa.crrcgc.cc/"
+
+        def work():
+            res = {}
+
+            def one(key, url):
+                try:
+                    res[key] = netinfo.http_ok(url, 5.0)
+                except Exception:
+                    res[key] = (False, "异常")
+
+            try:
+                ts = [threading.Thread(target=one, args=("wan", wan_url), daemon=True),
+                      threading.Thread(target=one, args=("lan", lan_url), daemon=True)]
+                for t in ts:
+                    t.start()
+                for t in ts:
+                    t.join(7)
+            finally:
+                self.root.after(0, lambda: self._health_done(res))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _health_done(self, res):
+        self._health_busy = False
+        self.health.update({k: v for k, v in res.items() if v})
+        for k in ("wan", "lan"):
+            if k in res:
+                self._health_miss[k] = 0 if res[k][0] else self._health_miss.get(k, 0) + 1
+        self._update_switch_ui()
+
+    def _toggle_mode(self, force=None):
+        """force 为 "lan"/"wan" 时不翻转、直接重放到该优先级（供「修复网络」使用）。"""
         if self._switching:
             return
         if not self.admin:
@@ -1664,26 +2284,134 @@ class App:
                                             "可在程序目录 config.json 的 switch 段修改网卡名称/IP。")
             return
         target = "wan" if self.switch_mode == "lan" else "lan"
+        # 若当前实际出口与优先级不符（目的缓存残留），这次点击用于重放+清缓存，不翻转
+        repair = False
+        if self.switch_mode in ("lan", "wan"):
+            ok_egress, _src = self._check_egress(self.switch_mode, lan, wan)
+            repair = ok_egress is False
+        if repair:
+            target = self.switch_mode
+        if force in ("lan", "wan"):
+            target, repair = force, True
         try:
             low = int(self.switch_cfg.get("low", 10))
             high = int(self.switch_cfg.get("high", 100))
         except Exception:
             low, high = 10, 100
+        if low >= high:                     # 配置异常时退回默认
+            low, high = 10, 100
         jobs = [(lan["name"], low if target == "lan" else high),
                 (wan["name"], low if target == "wan" else high)]
         label = "内网" if target == "lan" else "外网"
 
+        # 保证内外网处于前 2 优先级：其他已连接且有 IPv4 默认网关的网卡
+        # 若跃点数不高于 high（可能排进前二），统一抬到 high+1
+        pair_names = {lan["name"], wan["name"]}
+        bump_val = high + 1
+        bumped = []
+        for ad in self.adapters:
+            if ad["name"] in pair_names or not ad["up"] or "Loopback" in ad["name"]:
+                continue
+            has_v4_gw = any(":" not in g for g in (ad["gateways"] or []))
+            if not has_v4_gw:
+                continue                # 无 IPv4 默认网关，不参与默认路由竞争
+            if ad["metric_v4"] <= high:
+                bumped.append(ad["name"])
+                jobs.append((ad["name"], bump_val))
+        bump_note = (f"；已抬升 {len(bumped)} 张干扰网卡跃点至 {bump_val}"
+                     f"（{'、'.join(bumped)}）" if bumped else "")
+
+        # 内网域名分流：切到内网优先时，配置的后缀强制用内网 DNS 解析
+        # （避免公共 DNS 先应答给出外网视图 IP，导致内网资源访问失败）；
+        # 切回外网优先时移除规则，恢复公共解析。
+        lan_domains = self.switch_cfg.get("lan_domains") or []
+
         self._switching = True
+        self.health = {}            # 清掉旧结论：切换期间先显示「切换中」，等切完重新探测
+        self._health_miss = {}
         self.btn_switch.configure(text="正在切换…", state="disabled")
-        self._toast(f"正在切换到{label}优先…", "info")
+        self.lbl_mode.configure(text="◐ 切换中…", fg=WARN)
+        self._toast("正在刷新出口并清缓存…" if repair else f"正在切换到{label}优先…", "info")
 
         def worker():
+            # 第一阶段：写跃点（IP Helper 直调，单张网卡 <2ms）
+            t0 = time.perf_counter()
             results = [(name, val) + netinfo.set_metric(name, 4, val) for name, val in jobs]
-            self.root.after(0, lambda: self._switch_done(target, results))
+            metric_ms = (time.perf_counter() - t0) * 1000
+
+            # 关键一步：只改跃点，Windows 不会丢弃已有的目的缓存，同一目标会同时挂着
+            # 「旧网关」「新网关」两条记录，实际发包仍走旧网卡（表现为跃点改了但连不上内网）。
+            t0 = time.perf_counter()
+            cache_ok = netinfo.flush_route_cache()
+            cache_ms = (time.perf_counter() - t0) * 1000
+
+            # 顺手摘掉 CLOSE_WAIT 僵连接：应用（微信等）网络变化后常留下对端已关的半连接，
+            # 卡住发送队列但不报错，表现就是「网络是通的，文件就是发不出去」。
+            try:
+                closed, _cerr = netinfo.close_stale_tcp()
+            except Exception:
+                closed = 0
+
+            self.root.after(0, lambda: self._switch_applied(
+                target, results, metric_ms, cache_ms, cache_ok, bump_note,
+                bool(lan_domains), closed))
+
+            # 第二阶段（不阻塞界面）：域名分流 → 清 DNS 缓存 → 出口校验 → 实际连通确认
+            nrpt_res = []
+            if lan_domains:
+                if target == "lan":
+                    servers = netinfo.dns_servers(lan["name"])
+                    if servers:
+                        ok, msg = netinfo.nrpt_apply([(ns, servers[0]) for ns in lan_domains])
+                        for ns in lan_domains:
+                            nrpt_res.append((f"内网DNS分流 {ns}", ok, msg or f"经 {servers[0]}"))
+                    else:
+                        for ns in lan_domains:
+                            nrpt_res.append((f"内网DNS分流 {ns}", False, "未读取到内网 DNS 服务器"))
+                else:
+                    ok, msg = netinfo.nrpt_apply(remove_names=lan_domains)
+                    for ns in lan_domains:
+                        nrpt_res.append((f"域名分流恢复 {ns}", ok, msg or "已恢复公共解析"))
+            netinfo.flush_dns()
+            egress = self._check_egress(target, lan, wan)
+            verify = self._verify_switch(lan, wan)
+            self.root.after(0, lambda: self._switch_verified(
+                target, nrpt_res, verify, egress, lan, wan))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _switch_done(self, target, results):
+    @staticmethod
+    def _check_egress(target, lan, wan):
+        """确认流量真的从优先网卡出去。返回 (是否符合预期, 实际源地址)。"""
+        src = netinfo.egress_ip("223.5.5.5")
+        if not src:
+            return None, ""
+        def ips(ad):
+            return {i["ip"] for i in ad.get("ips", []) if i["family"] == "IPv4"}
+        want, other = (lan, wan) if target == "lan" else (wan, lan)
+        if src in ips(want):
+            return True, src
+        if src in ips(other):
+            return False, src
+        return None, src
+
+    @staticmethod
+    def _verify_switch(lan, wan):
+        """两侧网关 + 公网并发探测，确认路由真的通了（而不是只看 netsh 返回码）。"""
+        targets = []
+        for role, ad in (("内网网关", lan), ("外网网关", wan)):
+            gw = next((g for g in (ad.get("gateways") or []) if ":" not in g), "")
+            if gw:
+                targets.append((role, gw))
+        targets.append(("公网", "223.5.5.5"))
+        try:
+            return netinfo.probe_many(targets, 1000)
+        except Exception:
+            return []
+
+    def _switch_applied(self, target, results, metric_ms, cache_ms=0.0, cache_ok=True,
+                        bump_note="", nrpt_pending=False, closed_stale=0):
+        """跃点与目的缓存已处理：立刻刷新界面，不等域名分流。"""
         self._switching = False
         bad = [r for r in results if not r[2]]
         label = "内网" if target == "lan" else "外网"
@@ -1691,13 +2419,52 @@ class App:
             detail = "\n".join(f"{r[0]} → 跃点 {r[1]}：{r[3]}" for r in bad)
             self._toast(f"切换失败：{detail}", "err")
             messagebox.showerror(APP_NAME, f"切换到{label}优先失败：\n\n{detail}")
+            self._switch_failed = True
         else:
-            self._toast(f"已切换到{label}优先", "ok")
+            self._switch_failed = False
+            self._last_switch_ms = metric_ms
+            tail = " · 域名分流处理中…" if nrpt_pending else ""
+            cache_note = f" · 清缓存 {cache_ms:.0f} ms" if cache_ok else " · 清缓存失败"
+            stale_note = f" · 清理僵连接 {closed_stale} 条" if closed_stale else ""
+            self._toast(
+                f"已切换到{label}优先 · 跃点 {metric_ms:.0f} ms{cache_note}{stale_note}{bump_note}{tail}",
+                "ok" if cache_ok else "warn")
         self._ad_sig = None
         self._metric_dirty = False
         self._reload_metric_fields(force=True)
         self._update_switch_ui(mode=target if not bad else None)
         self._force_refresh()
+
+    def _switch_verified(self, target, nrpt_res=(), verify=(), egress=None, lan=None, wan=None):
+        """域名分流、出口校验与连通探测结果回填（第二阶段）。"""
+        self.root.after(400, self._probe_once)      # 切完立刻重判一次状态
+        if getattr(self, "_switch_failed", False):
+            return
+        label = "内网" if target == "lan" else "外网"
+        ok_egress, src = egress if isinstance(egress, tuple) else (None, "")
+        if ok_egress is False:
+            self._toast(f"已切到{label}优先，但流量仍从 {src} 出去（目的缓存未刷新），"
+                        f"请再点一次切换，或重启网卡后再试", "warn")
+            return
+        nrpt_bad = [r for r in nrpt_res if not r[1]]
+        need = f"{label}网关"
+        bad_need = [v for v in verify if v[0] == need and not v[1]]
+        good = " ".join(f"{lbl} {ms:.0f}ms" for lbl, ok, ms in verify if ok)
+        if bad_need:
+            self._toast(f"已切到{label}优先，但{label}网关无响应，请检查网线/网关配置", "warn")
+            return
+        if nrpt_bad:
+            detail = "；".join(f"{r[0]}：{r[2]}" for r in nrpt_bad)
+            self._toast(f"跃点已生效，但域名分流未完全生效：{detail}", "warn")
+            return
+        msg = f"已切换到{label}优先 · 跃点 {self._last_switch_ms:.0f} ms"
+        if ok_egress:
+            msg += f" · 出口 {src}"
+        if good:
+            msg += f" · 实测 {good}"
+        if nrpt_res:
+            msg += " · 域名分流已更新" if target == "lan" else " · 域名分流已恢复"
+        self._toast(msg, "ok")
 
     # ---------- 渲染：网卡 ----------
     @staticmethod
@@ -1790,7 +2557,7 @@ class App:
         if not sel:
             self.select_guid = None
             self._set_metric_enabled(False)
-            self.lbl_sel.configure(text="未选择适配器（在上方列表中单击一行）", fg=MUTED)
+            self.lbl_sel.configure(text="未选择适配器", fg=MUTED)
             return
         guid = sel[0].split("#")[0]
         if guid == self.select_guid:
@@ -1829,7 +2596,7 @@ class App:
         self.var_m6.set(str(ad["metric_v6"]) if ad["metric_v6"] else "")
         kind = "无线" if ad["if_type"] == 71 else ("以太网" if ad["if_type"] == 6 else "虚拟/其他")
         self.lbl_sel.configure(
-            text=f"{ad['name']}   ·   {kind}   ·   {fmt_link(ad['rx_speed'])}   ·   MTU {ad['mtu']}",
+            text=f"{ad['name']} · {kind} · MTU {ad['mtu']}",
             fg=TEXT)
 
     def _reset_metric_input(self):
@@ -1907,12 +2674,16 @@ class App:
         self._force_refresh()
 
     def _toast(self, msg, level="info"):
-        color = {"ok": OK, "err": ERR, "info": MUTED}.get(level, MUTED)
+        color = {"ok": OK, "err": ERR, "warn": WARN}.get(level, MUTED)
         self._toast_until = time.time() + 4
         self.lbl_stat_right.configure(text=msg, fg=color)
-        self.root.after(4000, self._clear_toast)
+        self._toast_seq = getattr(self, "_toast_seq", 0) + 1
+        seq = self._toast_seq
+        self.root.after(4000, lambda: self._clear_toast(seq))
 
-    def _clear_toast(self):
+    def _clear_toast(self, seq=None):
+        if seq is not None and seq != getattr(self, "_toast_seq", 0):
+            return                       # 已有更新的提示，别把新消息提前擦掉
         self._toast_until = 0
         self._update_status()
         self.lbl_stat_right.configure(fg=MUTED)
@@ -2143,9 +2914,12 @@ class App:
         except Exception:
             pass
         self.interval = float(self._cfg.get("interval", 2))
+        self._hint_open = bool(self._cfg.get("hint_open", True))
         # 默认留空：按「10.x 网段 + 无线网卡特征」自动识别，用户可在 config.json 的 switch 段指定
         self.switch_cfg = {"lan_ip": "", "lan_name": "", "wan_name": "",
-                           "low": 10, "high": 100}
+                           "low": 10, "high": 100,
+                           "wan_check": "http://www.baidu.com/",
+                           "lan_check": "http://coa.crrcgc.cc/"}
         user_switch = self._cfg.get("switch", {})
         if isinstance(user_switch, dict):
             self.switch_cfg.update(user_switch)
@@ -2166,6 +2940,7 @@ class App:
 
     def _save_config(self):
         cfg = {"interval": self.interval,
+               "hint_open": bool(getattr(self, "_hint_open", True)),
                "switch": self.switch_cfg,
                "ip_auto_check": bool(self.var_auto_check.get()) if hasattr(self, "var_auto_check") else self.auto_check,
                "ip_list": [{"name": it["name"], "ip": it["ip"], "note": it["note"]}
@@ -2184,6 +2959,7 @@ class App:
             self.collector.stop_evt.set()
         except Exception:
             pass
+        netinfo.shutdown_ps()
         self.root.destroy()
 
 
