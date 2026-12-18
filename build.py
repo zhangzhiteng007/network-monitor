@@ -64,7 +64,12 @@ def build(ver):
            "--workpath", os.path.join(ROOT, "build"),
            "--specpath", os.path.join(ROOT, "build"),
            SRC]
-    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+    # Conda 环境的 tcl/tk/ffi 等依赖 DLL 位于 Library\bin，加入 PATH 以便 PyInstaller 收集
+    env = os.environ.copy()
+    prefix = sys.base_prefix if not getattr(sys, "frozen", False) else sys.prefix
+    extra = [os.path.join(prefix, "Library", "bin"), prefix, os.path.join(prefix, "Scripts")]
+    env["PATH"] = os.pathsep.join(extra + [env.get("PATH", "")])
+    r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
     if r.returncode != 0:
         print(r.stdout[-3000:])

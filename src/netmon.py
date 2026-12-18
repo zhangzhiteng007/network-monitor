@@ -20,7 +20,7 @@ import netinfo
 from traffic import TrafficStore, ALL_NIC
 
 APP_NAME = "网络监控中心"
-APP_VER = "1.4.0"
+APP_VER = "1.5.1"
 FONT = "Microsoft YaHei UI"
 
 # ---------- 配色（浅色简洁风） ----------
@@ -171,17 +171,20 @@ def _parse_dt(text):
 class TrafficPanel:
     """可嵌入页签或独立窗口的流量统计面板：网卡 + 时段 + 汇总 + 双线面积图。"""
 
-    def __init__(self, parent, app, height=168, zoom=False):
+    def __init__(self, parent, app, height=168, zoom=False, initial_nic=None,
+                 initial_range=None, follow=None):
         self.app = app
         self.store = app.traffic
         self.height = height
         self.zoom = zoom
         self.fp, self.px = app.fp, app.px
         self.nic_var = tk.StringVar(value="全部网卡（合计）")
-        self.range_var = tk.StringVar(value="最近 1 小时")
+        self.range_var = tk.StringVar(value=initial_range or "最近 1 小时")
         self.var_start = tk.StringVar()
         self.var_end = tk.StringVar()
-        self.follow_var = tk.BooleanVar(value=not zoom)
+        if follow is None:
+            follow = not zoom
+        self.follow_var = tk.BooleanVar(value=follow)
         self.expanded = True
         self._last = None
         self._plot = None
@@ -266,7 +269,16 @@ class TrafficPanel:
                      fill="x", padx=self.px(16), pady=(self.px(5), self.px(10)))
 
         self._refresh_nics()
+        if initial_nic and initial_nic in list(self.cb_nic["values"]):
+            self.nic_var.set(initial_nic)
         self.refresh(True)
+
+    def select_nic(self, name):
+        vals = list(self.cb_nic["values"])
+        if name and name in vals:
+            self.follow_var.set(False)
+            self.nic_var.set(name)
+            self.refresh(True)
 
     def _init_custom(self):
         now = time.time()
@@ -572,12 +584,20 @@ class App:
         self._traffic_panels = []
         self._traffic_zoom = None
 
+        # USB 网卡流量监控与报警
+        self.usb_cfg = {"enabled": True, "nic": "", "period": "month",
+                        "value": 10.0, "unit": "GB"}
+        self._usb_alarm_key = None
+        self._usb_panel_linked = False
+        self._usb_nic_sig = None
+        self._usb_bar_state = (0.0, PRIMARY)
+
         self.admin = is_admin()
 
         self.root.title(f"{APP_NAME} v{APP_VER}")
         self.root.configure(bg=BG)
         self._set_icon()
-        w, h = self.px(1240), self.px(820)
+        w, h = self.px(1240), self.px(880)
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         self.root.geometry(f"{min(w, sw - 60)}x{min(h, sh - 90)}+{(sw - min(w, sw - 60)) // 2}+{max(20, (sh - min(h, sh - 90)) // 2 - 30)}")
         self.root.minsize(self.px(1000), self.px(640))
@@ -709,18 +729,21 @@ class App:
         self.tab_ip = tk.Frame(self._page_holder, bg=BG)
         self.tab_port = tk.Frame(self._page_holder, bg=BG)
         self.tab_probe = tk.Frame(self._page_holder, bg=BG)
-        self._tab_pages = [self.tab_ad, self.tab_ip, self.tab_port, self.tab_probe]
+        self.tab_usb = tk.Frame(self._page_holder, bg=BG)
+        self._tab_pages = [self.tab_ad, self.tab_ip, self.tab_port,
+                           self.tab_probe, self.tab_usb]
 
         self._build_tab_adapters()
         self._build_tab_ip()
         self._build_tab_ports()
         self._build_tab_probe()
+        self._build_tab_usb()
         self._select_tab(0)
 
     def _build_tabbar(self, parent):
         self._tab_idx = -1
         self._tab_hover = -1
-        titles = ["网卡与 IP", "IP 连通检测", "端口状态", "端口探活"]
+        titles = ["网卡与 IP", "IP 连通检测", "端口状态", "端口探活", "流量监控"]
 
         self._tabbar_h = self.px(68)
         cv = tk.Canvas(parent, bg=BG, height=self._tabbar_h, highlightthickness=0,
@@ -822,6 +845,8 @@ class App:
             else:
                 page.pack_forget()
         self._redraw_tabs()
+        if idx == 4 and hasattr(self, "usb_stats"):
+            self._update_usb_monitor()
 
     def _build_header(self):
         head = tk.Frame(self.root, bg=CARD, height=self.px(70))
@@ -831,7 +856,7 @@ class App:
         left = tk.Frame(head, bg=CARD)
         left.pack(side="left", fill="y", padx=self.px(22))
         tk.Label(left, text=APP_NAME, bg=CARD, fg=TEXT, font=self.fp(17, True)).pack(anchor="w", pady=(self.px(12), 0))
-        tk.Label(left, text=f"适配器 · IP 连通 · 端口 · 跃点数    实时监控   ·   v{APP_VER}",
+        tk.Label(left, text=f"适配器 · IP 连通 · 端口 · 跃点数 · 流量监控    实时监控   ·   v{APP_VER}",
                  bg=CARD, fg=MUTED, font=self.fp(11)).pack(anchor="w")
 
         right = tk.Frame(head, bg=CARD)
@@ -914,10 +939,6 @@ class App:
         self.tv_ad.bind("<<TreeviewSelect>>", self._on_ad_select)
         self.tv_ad.bind("<Button-3>", self._ad_menu)
         self.tv_ad.bind("<Double-1>", lambda e: self.ent_m4.focus_set())
-
-        # 流量统计面板（可折叠 / 可放大）
-        self.traffic_panel = TrafficPanel(tab, self, height=self.px(150))
-        self._traffic_panels.append(self.traffic_panel)
 
         # 跃点数配置卡片
         conf = tk.Frame(tab, bg=CARD, highlightthickness=1, highlightbackground=LINE)
@@ -1481,6 +1502,338 @@ class App:
         tk.Label(tab, text="每 5 秒自动检测一次已添加的目标；探活使用 TCP 连接，超时 2 秒。",
                  bg=BG, fg=MUTED, font=self.fp(11), anchor="w").pack(fill="x", pady=(self.px(8), 0))
 
+    # --- Tab: USB 流量监控 ---
+    def _build_tab_usb(self):
+        tab = self.tab_usb
+        cfg = self.usb_cfg
+
+        card = tk.Frame(tab, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        card.pack(fill="x", pady=(0, self.px(10)))
+
+        head = tk.Frame(card, bg=CARD)
+        head.pack(fill="x", padx=self.px(16), pady=(self.px(10), 0))
+        tk.Label(head, text="USB 网卡流量监控", bg=CARD, fg=TEXT,
+                 font=self.fp(12, True)).pack(side="left")
+        self.lbl_usb_conn = tk.Label(head, text="等待数据…", bg=CARD, fg=MUTED,
+                                     font=self.fp(11, True))
+        self.lbl_usb_conn.pack(side="right")
+        self.var_usb_nic = tk.StringVar(value=str(cfg.get("nic", "") or ""))
+        self.cb_usb_nic = ttk.Combobox(head, textvariable=self.var_usb_nic, width=19,
+                                       state="readonly")
+        self.cb_usb_nic.pack(side="right", padx=(self.px(6), self.px(14)))
+        self.cb_usb_nic.bind("<<ComboboxSelected>>", self._on_usb_nic_pick)
+        tk.Label(head, text="监控网卡", bg=CARD, fg=MUTED,
+                 font=self.fp(11)).pack(side="right")
+
+        self.usb_banner = tk.Label(card, text="正在检测 USB 网卡…", bg=PRIMARY_BG, fg=PRIMARY_DK,
+                                   font=self.fp(11, True), anchor="w",
+                                   padx=self.px(10), pady=self.px(6))
+        self.usb_banner.pack(fill="x", padx=self.px(16), pady=(self.px(8), 0))
+
+        stat = tk.Frame(card, bg=CARD)
+        stat.pack(fill="x", padx=self.px(16), pady=(self.px(8), 0))
+        self.usb_stats = {}
+        self.usb_subs = {}
+        specs = (("down", "当前下行速率", "接收"), ("up", "当前上行速率", "发送"),
+                 ("day", "今日累计流量", "↓ 0 B  ↑ 0 B"), ("month", "本月累计流量", "↓ 0 B  ↑ 0 B"))
+        for i, (key, title, sub_txt) in enumerate(specs):
+            cell = tk.Frame(stat, bg=ROW_ALT, highlightthickness=1, highlightbackground=LINE)
+            cell.pack(side="left", fill="x", expand=True,
+                      padx=(0, self.px(8) if i < len(specs) - 1 else 0))
+            tk.Label(cell, text=title, bg=ROW_ALT, fg=MUTED,
+                     font=self.fp(10)).pack(anchor="w", padx=self.px(9), pady=(self.px(5), 0))
+            lab = tk.Label(cell, text="—", bg=ROW_ALT, fg=TEXT, font=self.fp(12, True))
+            lab.pack(anchor="w", padx=self.px(9))
+            sub = tk.Label(cell, text=sub_txt, bg=ROW_ALT, fg=MUTED, font=self.fp(9))
+            sub.pack(anchor="w", padx=self.px(9), pady=(0, self.px(5)))
+            self.usb_stats[key] = lab
+            self.usb_subs[key] = sub
+
+        prog = tk.Frame(card, bg=CARD)
+        prog.pack(fill="x", padx=self.px(16), pady=(self.px(10), self.px(10)))
+        self.usb_bar = tk.Canvas(prog, height=self.px(10), bg="#E6EDF5",
+                                 highlightthickness=0, bd=0)
+        self.usb_bar.pack(fill="x")
+        self.usb_bar.bind("<Configure>", lambda e: self._draw_usb_bar())
+        self.lbl_usb_limit = tk.Label(prog, text="", bg=CARD, fg=MUTED,
+                                      font=self.fp(10), anchor="w")
+        self.lbl_usb_limit.pack(fill="x", pady=(self.px(4), 0))
+
+        alarm = tk.Frame(tab, bg=CARD, highlightthickness=1, highlightbackground=LINE)
+        alarm.pack(fill="x", pady=(0, self.px(10)))
+        row = tk.Frame(alarm, bg=CARD)
+        row.pack(fill="x", padx=self.px(16), pady=(self.px(10), 0))
+        tk.Label(row, text="流量报警设置", bg=CARD, fg=TEXT,
+                 font=self.fp(12, True)).pack(side="left")
+        self.var_usb_enabled = tk.BooleanVar(value=bool(cfg.get("enabled", True)))
+        tk.Checkbutton(row, text="启用报警", variable=self.var_usb_enabled, bg=CARD, fg=TEXT,
+                       font=self.fp(11), activebackground=CARD, selectcolor=CARD,
+                       highlightthickness=0, bd=0).pack(side="left", padx=(self.px(14), 0))
+        tk.Label(row, text="统计周期", bg=CARD, fg=MUTED,
+                 font=self.fp(11)).pack(side="left", padx=(self.px(16), 0))
+        self.var_usb_period = tk.StringVar(
+            value="本月累计" if cfg.get("period") == "month" else "今日累计")
+        cbp = ttk.Combobox(row, textvariable=self.var_usb_period,
+                           values=["今日累计", "本月累计"], width=9, state="readonly")
+        cbp.pack(side="left", padx=(self.px(6), 0))
+        tk.Label(row, text="报警值", bg=CARD, fg=MUTED,
+                 font=self.fp(11)).pack(side="left", padx=(self.px(16), 0))
+        try:
+            val_txt = "%g" % float(cfg.get("value", 10.0))
+        except Exception:
+            val_txt = "10"
+        self.var_usb_value = tk.StringVar(value=val_txt)
+        ttk.Entry(row, textvariable=self.var_usb_value, width=8).pack(
+            side="left", padx=(self.px(6), 0))
+        self.var_usb_unit = tk.StringVar(
+            value="MB" if str(cfg.get("unit", "GB")) == "MB" else "GB")
+        cbu = ttk.Combobox(row, textvariable=self.var_usb_unit, values=["MB", "GB"],
+                           width=4, state="readonly")
+        cbu.pack(side="left", padx=(self.px(6), 0))
+        ttk.Button(row, text="保存设置", style="Primary.TButton",
+                   command=self._save_usb_settings).pack(side="left", padx=(self.px(14), 0))
+        ttk.Button(row, text="重置本期统计",
+                   command=self._reset_usb_period).pack(side="left", padx=(self.px(8), 0))
+
+        tk.Label(alarm, text="达到或超过报警值时：触发红色横幅、提示音与弹窗提醒；同一周期内只提醒一次，"
+                             "调高阈值或进入新周期后自动恢复。累计值按程序运行期间的网卡字节增量统计。",
+                 bg=CARD, fg=MUTED, font=self.fp(11), anchor="w").pack(
+                     fill="x", padx=self.px(16), pady=(self.px(6), self.px(10)))
+
+        self.usb_traffic_panel = TrafficPanel(tab, self, height=self.px(140),
+                                              initial_nic=str(cfg.get("nic", "") or "") or None,
+                                              initial_range="今日", follow=False)
+        self._traffic_panels.append(self.usb_traffic_panel)
+        self._update_usb_monitor()
+
+    def _usb_target_name(self):
+        """优先使用指定网卡；未指定时自动匹配名称包含 usb + phone 的网卡。"""
+        cfg_nic = str(self.usb_cfg.get("nic", "") or "").strip()
+        if cfg_nic:
+            return cfg_nic
+        adapters = getattr(self, "adapters", []) or []
+        for ad in adapters:
+            low = str(ad.get("name", "")).lower()
+            if "usb" in low and "phone" in low:
+                return ad["name"]
+        for ad in adapters:
+            low = str(ad.get("name", "")).lower()
+            if low in ("phone-usb", "usb-phone") or "phone-usb" in low or "usb-phone" in low:
+                return ad["name"]
+        return ""
+
+    def _usb_limit_bytes(self):
+        try:
+            val = float(self.usb_cfg.get("value", 0) or 0)
+        except Exception:
+            return 0.0
+        if val <= 0:
+            return 0.0
+        unit = "GB" if str(self.usb_cfg.get("unit", "GB")).upper() == "GB" else "MB"
+        return val * (1024 ** 3 if unit == "GB" else 1024 ** 2)
+
+    def _refresh_usb_nic_choices(self):
+        names = [ad["name"] for ad in self.adapters]
+        sig = tuple(names)
+        if sig != self._usb_nic_sig:
+            self._usb_nic_sig = sig
+            self.cb_usb_nic["values"] = names
+        target = self._usb_target_name()
+        if target:
+            if self.var_usb_nic.get() != target:
+                self.var_usb_nic.set(target)
+        elif self.var_usb_nic.get() not in names:
+            self.var_usb_nic.set("")
+
+    def _on_usb_nic_pick(self, _evt=None):
+        name = self.var_usb_nic.get().strip()
+        if not name:
+            return
+        self.usb_cfg["nic"] = name
+        self._usb_alarm_key = None
+        self._save_config()
+        self._sync_usb_panel(force=True)
+        self._update_usb_monitor()
+
+    def _save_usb_settings(self):
+        try:
+            val = float(str(self.var_usb_value.get()).strip().replace(",", ""))
+        except Exception:
+            self._toast("报警值请输入大于 0 的数字", "err")
+            return
+        if val <= 0:
+            self._toast("报警值必须大于 0", "err")
+            return
+        self.usb_cfg["enabled"] = bool(self.var_usb_enabled.get())
+        self.usb_cfg["period"] = "month" if self.var_usb_period.get() == "本月累计" else "day"
+        self.usb_cfg["value"] = val
+        self.usb_cfg["unit"] = "MB" if self.var_usb_unit.get() == "MB" else "GB"
+        self._usb_alarm_key = None
+        self._save_config()
+        self._update_usb_monitor()
+        self._toast(f"USB 流量报警设置已保存："
+                    f"{'本月' if self.usb_cfg['period'] == 'month' else '今日'} "
+                    f"{val:g} {self.usb_cfg['unit']}", "ok")
+
+    def _reset_usb_period(self):
+        target = self._usb_target_name()
+        if not target:
+            self._toast("未检测到 USB 网卡，无法重置", "err")
+            return
+        period = "month" if self.usb_cfg.get("period") == "month" else "day"
+        label = "本月" if period == "month" else "今日"
+        if not messagebox.askyesno("重置流量统计",
+                                   f"确定清零 {target} 的{label}累计流量吗？",
+                                   parent=self.root):
+            return
+        self.traffic.reset_period(target, period)
+        self.traffic.save(traffic_path(), force=True)
+        self._usb_alarm_key = None
+        self._update_usb_monitor()
+        self._toast(f"已重置 {target} 的{label}累计流量", "ok")
+
+    def _draw_usb_bar(self):
+        cv = getattr(self, "usb_bar", None)
+        if not cv or not cv.winfo_exists():
+            return
+        w, h = cv.winfo_width(), cv.winfo_height()
+        if w < 4 or h < 2:
+            return
+        cv.delete("all")
+        ratio, color = self._usb_bar_state
+        cv.create_rectangle(0, 0, w, h, fill="#E6EDF5", outline="")
+        fw = int(max(0.0, min(1.0, ratio)) * (w - 2))
+        if fw > 0:
+            cv.create_rectangle(1, 1, 1 + fw, h - 1, fill=color, outline="")
+
+    def _update_usb_monitor(self):
+        if not hasattr(self, "usb_stats"):
+            return
+        if not self.root.winfo_exists():
+            return
+        self._refresh_usb_nic_choices()
+        target = self._usb_target_name()
+        cur = next((ad for ad in self.adapters if ad["name"] == target), None) if target else None
+        if target:
+            rx, tx = self.rates.get(target, (0.0, 0.0))
+            day = self.traffic.period_totals(target, "day")
+            month = self.traffic.period_totals(target, "month")
+            conn_txt = f"● {target} 已连接" if (cur and cur.get("up")) else f"○ {target} 未连接"
+            conn_fg = OK if (cur and cur.get("up")) else WARN
+        else:
+            rx = tx = 0.0
+            day = {"rx": 0.0, "tx": 0.0, "total": 0.0, "key": ""}
+            month = {"rx": 0.0, "tx": 0.0, "total": 0.0, "key": ""}
+            conn_txt = "未检测到 USB 网卡"
+            conn_fg = MUTED
+        self.lbl_usb_conn.configure(text=conn_txt, fg=conn_fg)
+
+        self.usb_stats["down"].configure(text=fmt_rate(rx) if target else "—")
+        self.usb_stats["up"].configure(text=fmt_rate(tx) if target else "—")
+        self.usb_stats["day"].configure(text=fmt_bytes(day["total"]) if target else "—")
+        self.usb_stats["month"].configure(text=fmt_bytes(month["total"]) if target else "—")
+        self.usb_subs["day"].configure(
+            text=f"↓ {fmt_bytes(day['rx'])}  ↑ {fmt_bytes(day['tx'])}" if target else "—")
+        self.usb_subs["month"].configure(
+            text=f"↓ {fmt_bytes(month['rx'])}  ↑ {fmt_bytes(month['tx'])}" if target else "—")
+
+        period = "month" if self.usb_cfg.get("period") == "month" else "day"
+        period_label = "本月累计" if period == "month" else "今日累计"
+        use = month if period == "month" else day
+        total, key = use["total"], use["key"]
+        limit = self._usb_limit_bytes()
+        enabled = bool(self.usb_cfg.get("enabled", True))
+        ratio = (total / limit) if (limit > 0 and target) else 0.0
+        pct = ratio * 100.0
+
+        if not target:
+            self.usb_banner.configure(
+                text="未检测到 USB 网卡：请确认设备已插入，或在上方“监控网卡”中手动选择",
+                bg="#F4F6F9", fg=MUTED)
+            self._usb_bar_state = (0.0, "#94A3B8")
+            self.lbl_usb_limit.configure(text="默认自动匹配名称包含 usb 与 phone 的网卡（如 Phone-USB）")
+        elif not enabled:
+            self.usb_banner.configure(
+                text="流量报警未启用：在下方勾选“启用报警”并设置报警值后点击保存设置",
+                bg="#F4F6F9", fg=MUTED)
+            self._usb_bar_state = (min(ratio, 1.0), "#94A3B8")
+            self.lbl_usb_limit.configure(
+                text=f"{period_label}：{fmt_bytes(total)} · 历史数据来自 {os.path.basename(traffic_path())}")
+        elif limit <= 0:
+            self.usb_banner.configure(text="报警阈值无效，请设置大于 0 的报警值",
+                                      bg="#FEF3C7", fg=WARN)
+            self._usb_bar_state = (0.0, "#94A3B8")
+            self.lbl_usb_limit.configure(text="请检查“报警值”是否为正数")
+        else:
+            if ratio >= 1.0:
+                self._usb_bar_state = (1.0, ERR)
+                self.usb_banner.configure(
+                    text=f"⚠ 已超过流量报警值：{period_label} {fmt_bytes(total)} ≥ {fmt_bytes(limit)}",
+                    bg="#FDECEA", fg=ERR)
+            elif ratio >= 0.8:
+                self._usb_bar_state = (ratio, WARN)
+                self.usb_banner.configure(
+                    text=f"接近流量报警值：{period_label} {fmt_bytes(total)}，已达 {pct:.1f}%（阈值 {fmt_bytes(limit)}）",
+                    bg="#FEF3C7", fg=WARN)
+            else:
+                self._usb_bar_state = (ratio, PRIMARY)
+                self.usb_banner.configure(
+                    text=f"流量正常：{period_label} {fmt_bytes(total)} / {fmt_bytes(limit)}（已用 {pct:.1f}%）",
+                    bg=PRIMARY_BG, fg=PRIMARY_DK)
+            self.lbl_usb_limit.configure(
+                text=f"报警值 {fmt_bytes(limit)}（{period_label}） · 已用 {pct:.1f}% · 今日 {fmt_bytes(day['total'])}"
+                     f" · 本月 {fmt_bytes(month['total'])} · 按程序运行期间累计")
+        self._draw_usb_bar()
+
+        # 达到阈值时触发提醒；同一周期 + 同一阈值只触发一次
+        alarm_key = (period, key, int(limit))
+        if target and enabled and limit > 0 and total >= limit:
+            if self._usb_alarm_key != alarm_key:
+                self._usb_alarm_key = alarm_key
+                self._fire_usb_alarm(target, period_label, total, limit)
+        elif self._usb_alarm_key == alarm_key:
+            self._usb_alarm_key = None
+
+        self._sync_usb_panel()
+
+    def _sync_usb_panel(self, force=False):
+        panel = getattr(self, "usb_traffic_panel", None)
+        if not panel:
+            return
+        try:
+            if not panel.cb_nic.winfo_exists():
+                return
+            target = self._usb_target_name()
+            if not target:
+                return
+            panel._refresh_nics()
+            vals = list(panel.cb_nic["values"])
+            if target not in vals:
+                return
+            if force or not self._usb_panel_linked:
+                self._usb_panel_linked = True
+                panel.select_nic(target)
+        except Exception:
+            pass
+
+    def _fire_usb_alarm(self, nic, period_label, total, limit):
+        msg = f"{nic} {period_label}流量已达 {fmt_bytes(total)}，超过报警值 {fmt_bytes(limit)}。"
+        self._toast("USB 流量报警：" + msg, "err")
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        except Exception:
+            try:
+                self.root.bell()
+            except Exception:
+                pass
+        try:
+            self.root.attributes("-topmost", True)
+            self.root.after(1200, lambda: self.root.attributes("-topmost", False))
+        except Exception:
+            pass
+        self.root.after(60, lambda: messagebox.showwarning("USB 流量报警", msg, parent=self.root))
+
     # ---------- 数据流 ----------
     def push_snapshot(self, snap):
         try:
@@ -1531,6 +1884,7 @@ class App:
                 panel.refresh_throttled()
             except Exception:
                 pass
+        self._update_usb_monitor()
         self._render_adapters()
         self._render_ports()
         self._update_status()
@@ -2149,6 +2503,20 @@ class App:
         user_switch = self._cfg.get("switch", {})
         if isinstance(user_switch, dict):
             self.switch_cfg.update(user_switch)
+        user_usb = self._cfg.get("usb_alarm", {})
+        if isinstance(user_usb, dict):
+            self.usb_cfg["nic"] = str(user_usb.get("nic", "") or "")
+            self.usb_cfg["enabled"] = bool(user_usb.get("enabled", True))
+            if user_usb.get("period") in ("day", "month"):
+                self.usb_cfg["period"] = user_usb["period"]
+            try:
+                uval = float(user_usb.get("value", 10.0))
+                if uval > 0:
+                    self.usb_cfg["value"] = uval
+            except Exception:
+                pass
+            if user_usb.get("unit") in ("MB", "GB"):
+                self.usb_cfg["unit"] = user_usb["unit"]
         probes = self._cfg.get("probes", [])
         for i, p in enumerate(probes):
             self._probe_seq = max(self._probe_seq, i + 1)
@@ -2168,6 +2536,7 @@ class App:
         cfg = {"interval": self.interval,
                "switch": self.switch_cfg,
                "ip_auto_check": bool(self.var_auto_check.get()) if hasattr(self, "var_auto_check") else self.auto_check,
+               "usb_alarm": dict(self.usb_cfg),
                "ip_list": [{"name": it["name"], "ip": it["ip"], "note": it["note"]}
                            for it in self.ip_items],
                "probes": [{"name": p["name"], "host": p["host"], "port": p["port"]} for p in self.probes]}

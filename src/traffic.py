@@ -14,6 +14,8 @@ import time
 
 RAW_WINDOW = 15 * 60          # 原始采样保留时长（秒）
 ARCHIVE_WINDOW = 24 * 3600    # 分钟桶保留时长（秒）
+DAY_KEEP_DAYS = 62            # 每日累计保留天数
+MONTH_KEEP_MONTHS = 13        # 每月累计保留月数
 MAX_GAP = 120                 # 超过该间隔的采样视为休眠/暂停，不计入统计
 ALL_NIC = "__all__"
 
@@ -28,6 +30,8 @@ class TrafficStore:
         self._prev = {}       # nic -> [rx_total, tx_total, ts]
         self._raw = {}        # nic -> [[ts, drx, dtx, dt, rx_rate, tx_rate], ...]
         self._buckets = {}    # nic -> [[minute, rx_sum, tx_sum, rx_peak, tx_peak, span, n], ...]
+        self._daily = {}      # nic -> {"YYYY-MM-DD": [rx_sum, tx_sum]}
+        self._monthly = {}    # nic -> {"YYYY-MM": [rx_sum, tx_sum]}
         self._dirty = False
         self._gen = 0
         self._last_save = 0.0
@@ -54,6 +58,24 @@ class TrafficStore:
                     drx, dtx = max(rx, 0.0), max(tx, 0.0)
                 rr, tr = drx / dt, dtx / dt
                 self._raw.setdefault(nic, []).append([ts, drx, dtx, dt, rr, tr])
+                if drx or dtx:
+                    lt = time.localtime(ts)
+                    day = time.strftime("%Y-%m-%d", lt)
+                    month = day[:7]
+                    dm = self._daily.setdefault(nic, {})
+                    cell = dm.get(day)
+                    if cell is None:
+                        dm[day] = [drx, dtx]
+                    else:
+                        cell[0] += drx
+                        cell[1] += dtx
+                    mm = self._monthly.setdefault(nic, {})
+                    cell = mm.get(month)
+                    if cell is None:
+                        mm[month] = [drx, dtx]
+                    else:
+                        cell[0] += drx
+                        cell[1] += dtx
                 self._rollup(nic, ts)
             self._dirty = True
             self._gen += 1
@@ -80,6 +102,16 @@ class TrafficStore:
         if bl:
             keep = now - ARCHIVE_WINDOW
             self._buckets[nic] = [b for b in bl if b[0] >= keep]
+        dm = self._daily.get(nic)
+        if dm:
+            keep_day = time.strftime("%Y-%m-%d", time.localtime(now - DAY_KEEP_DAYS * 86400))
+            for key in [k for k in dm if k < keep_day]:
+                del dm[key]
+        mm = self._monthly.get(nic)
+        if mm:
+            keep_month = time.strftime("%Y-%m", time.localtime(now - MONTH_KEEP_MONTHS * 30 * 86400))
+            for key in [k for k in mm if k < keep_month]:
+                del mm[key]
 
     def _get_bucket(self, nic, minute):
         bl = self._buckets.setdefault(nic, [])
@@ -179,10 +211,49 @@ class TrafficStore:
                 "last_ts": last_ts,
             }
 
+    def period_totals(self, nic, period="day", ts=None):
+        """返回某网卡在指定自然日/自然月的累计流量（按本机本地时间）。
+
+        period: "day" 今日 / "month" 本月；ts 可传入时间戳用于查询历史周期。
+        """
+        when = time.time() if ts is None else float(ts)
+        lt = time.localtime(when)
+        with self._lock:
+            if period == "month":
+                key = time.strftime("%Y-%m", lt)
+                src = self._monthly.get(nic, {})
+            else:
+                key = time.strftime("%Y-%m-%d", lt)
+                src = self._daily.get(nic, {})
+            cell = src.get(key)
+            rx, tx = (float(cell[0]), float(cell[1])) if cell else (0.0, 0.0)
+            return {"rx": rx, "tx": tx, "total": rx + tx, "key": key,
+                    "period": period, "nic": nic}
+
+    def reset_period(self, nic, period="day", ts=None):
+        """清零某网卡当前自然日/自然月的累计流量。"""
+        when = time.time() if ts is None else float(ts)
+        lt = time.localtime(when)
+        with self._lock:
+            if period == "month":
+                key = time.strftime("%Y-%m", lt)
+                src = self._monthly.get(nic)
+            else:
+                key = time.strftime("%Y-%m-%d", lt)
+                src = self._daily.get(nic)
+            if src and key in src:
+                del src[key]
+                self._dirty = True
+                self._gen += 1
+                return True
+            return False
+
     def clear(self):
         with self._lock:
             self._raw.clear()
             self._buckets.clear()
+            self._daily.clear()
+            self._monthly.clear()
             self._dirty = True
             self._gen += 1
 
@@ -197,6 +268,12 @@ class TrafficStore:
                 self._buckets = {k: [list(b) for b in v] for k, v in data.get("buckets", {}).items()}
                 self._raw = {k: [list(s) for s in v] for k, v in data.get("raw", {}).items()}
                 self._prev = {k: list(v) for k, v in data.get("prev", {}).items()}
+                if "daily" in data or "monthly" in data:
+                    self._daily = _load_period_map(data.get("daily"))
+                    self._monthly = _load_period_map(data.get("monthly"))
+                else:
+                    # 旧版历史文件没有日/月聚合：从现有 24 小时采样重建一次
+                    self._daily, self._monthly = _rebuild_period_maps(self._raw, self._buckets)
                 now = time.time()
                 for bl in self._buckets.values():
                     bl[:] = [b for b in bl if b[0] >= now - ARCHIVE_WINDOW]
@@ -213,7 +290,8 @@ class TrafficStore:
             if not force and now - self._last_save < min_interval:
                 return
             payload = {"version": 1, "buckets": self._buckets,
-                       "raw": self._raw, "prev": self._prev}
+                       "raw": self._raw, "prev": self._prev,
+                       "daily": self._daily, "monthly": self._monthly}
             gen = self._gen
         try:
             tmp = path + ".tmp"
@@ -226,6 +304,68 @@ class TrafficStore:
                     self._dirty = False
         except Exception:
             pass
+
+
+def _rebuild_period_maps(raw_map, bucket_map):
+    """旧版历史文件迁移：用现有的原始采样与分钟桶重建日/月累计。"""
+    daily, monthly = {}, {}
+
+    def put(nic, ts, rx, tx):
+        if rx <= 0 and tx <= 0:
+            return
+        lt = time.localtime(ts)
+        day = time.strftime("%Y-%m-%d", lt)
+        month = day[:7]
+        dm = daily.setdefault(nic, {})
+        cell = dm.get(day)
+        if cell is None:
+            dm[day] = [rx, tx]
+        else:
+            cell[0] += rx
+            cell[1] += tx
+        mm = monthly.setdefault(nic, {})
+        cell = mm.get(month)
+        if cell is None:
+            mm[month] = [rx, tx]
+        else:
+            cell[0] += rx
+            cell[1] += tx
+
+    for nic, rows in (raw_map or {}).items():
+        for row in rows or ():
+            try:
+                if len(row) >= 3:
+                    put(nic, float(row[0]), float(row[1]), float(row[2]))
+            except Exception:
+                pass
+    for nic, rows in (bucket_map or {}).items():
+        for row in rows or ():
+            try:
+                if len(row) >= 3:
+                    put(nic, float(row[0]) + 30.0, float(row[1]), float(row[2]))
+            except Exception:
+                pass
+    return daily, monthly
+
+
+def _load_period_map(raw):
+    """加载 daily/monthly 聚合，过滤掉损坏数据。"""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for nic, table in raw.items():
+        if not isinstance(table, dict):
+            continue
+        clean = {}
+        for key, val in table.items():
+            try:
+                if isinstance(val, (list, tuple)) and len(val) >= 2:
+                    clean[str(key)] = [float(val[0]), float(val[1])]
+            except Exception:
+                continue
+        if clean:
+            out[nic] = clean
+    return out
 
 
 def _downsample(points, max_points):
