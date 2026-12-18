@@ -624,6 +624,11 @@ class ProxyPanel:
         self._async(lambda: proxyinfo.read_settings(with_winhttp), self._apply_settings)
 
     def _apply_settings(self, st):
+        try:
+            if not self.outer.winfo_exists():
+                return          # 窗口已重建（如最大化缩放），旧面板的异步结果直接丢弃
+        except Exception:
+            return
         if not isinstance(st, dict) or "error" in st:
             self.lbl_mode.configure(text="读取失败", bg=ROW_ALT, fg=ERR)
             return
@@ -864,6 +869,11 @@ class ProxyPanel:
             self.d_vars[key].set(self._full.get(key, "—"))
 
     def _sync_detail_result(self):
+        try:
+            if not self.outer.winfo_exists():
+                return
+        except Exception:
+            return
         res = self._res
         if not res:
             return
@@ -942,9 +952,17 @@ class Collector(threading.Thread):
 
 
 class App:
+    # 小窗设计尺寸（未乘 DPI）；窗口最大化/全屏时按可用空间等比放大整个界面
+    BASE_W, BASE_H = 1240, 880
+
     def __init__(self, root):
         self.root = root
-        self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        self._dpi_scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        self.scale = self._dpi_scale
+        self._ui_factor = 1.0       # 相对小窗设计的界面缩放倍数（最大化时 >1）
+        self._resize_job = None
+        self._rebuilding = False
+        self._ui_ready = False
         self.snap = None
         self.adapters = []
         self.ports = []
@@ -1008,6 +1026,8 @@ class App:
             value=f"{int(self.interval)} 秒" if int(self.interval) in (1, 2, 3, 5) else "2 秒")
         self._build_ui()
         self._refresh_probe_table()
+        self._ui_ready = True
+        self.root.bind("<Configure>", self._on_root_configure, add="+")
 
         self.collector = Collector(self)
         self.collector.start()
@@ -1027,6 +1047,87 @@ class App:
 
     def fp(self, size, bold=False):
         return (FONT, -self.px(size), "bold" if bold else "normal")
+
+    # ---------- 最大化/全屏时整体等比缩放 ----------
+    def _on_root_configure(self, ev):
+        """窗口尺寸变化（含点最大化/缩放按钮）后延迟判定是否需要等比缩放。"""
+        if ev.widget is not self.root:
+            return
+        if self._rebuilding or not self._ui_ready:
+            return
+        if self._resize_job is not None:
+            try:
+                self.root.after_cancel(self._resize_job)
+            except Exception:
+                pass
+        self._resize_job = self.root.after(220, self._apply_window_scale)
+
+    def _target_ui_factor(self):
+        """按窗口当前尺寸计算整体缩放倍数；小窗/空间不足时保持 1.0。"""
+        try:
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+        except Exception:
+            return 1.0
+        if w <= 1 or h <= 1:
+            return 1.0
+        fw = w / (self.BASE_W * self._dpi_scale)
+        fh = h / (self.BASE_H * self._dpi_scale)
+        f = min(fw, fh)
+        if f < 1.06:            # 死区：略大于设计尺寸不重建，避免边界抖动
+            return 1.0
+        return f
+
+    def _apply_window_scale(self):
+        self._resize_job = None
+        if self._rebuilding or not self._ui_ready:
+            return
+        factor = self._target_ui_factor()
+        if abs(factor - self._ui_factor) < 0.02:
+            return
+        self._rebuild_for_scale(factor)
+
+    def _rebuild_for_scale(self, factor):
+        """按新倍数重建主界面：字体、控件、间距、表格行高全部等比缩放。"""
+        self._rebuilding = True
+        try:
+            prev_tab = max(0, getattr(self, "_tab_idx", 0))
+            try:
+                zoom_was_open = bool(self._traffic_zoom is not None
+                                     and self._traffic_zoom.winfo_exists())
+            except Exception:
+                zoom_was_open = False
+            self._ui_factor = factor
+            self.scale = self._dpi_scale * factor
+            # 关闭并销毁旧界面（旧 ProxyPanel 的异步回调会检测控件已销毁而安全退出）
+            self.proxy_panel = None
+            for child in list(self.root.winfo_children()):
+                try:
+                    child.destroy()
+                except Exception:
+                    pass
+            self._traffic_panels = []
+            self._traffic_zoom = None
+            self._tab_idx = -1
+            self._tab_hover = -1
+            self._ad_sig = None
+            self._port_sig = None
+            self._usb_nic_sig = None
+            self.root.minsize(self.px(1000), self.px(640))
+            self._build_style()
+            self._build_ui()
+            # 用已有数据刷新各页签，避免重建后短暂空白
+            self._render_adapters()
+            self._render_ports(force=True)
+            self._render_ip_table()
+            self._refresh_probe_table()
+            self._update_status()
+            self._update_switch_ui()
+            if prev_tab != 0:
+                self._select_tab(prev_tab)
+            if zoom_was_open:
+                self.open_traffic_zoom()
+        finally:
+            self._rebuilding = False
 
     def _set_icon(self):
         try:
